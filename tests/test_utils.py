@@ -4,6 +4,7 @@ import os
 import copy
 import filecmp
 from io import BytesIO
+import tempfile
 import zipfile
 from collections import deque
 
@@ -299,9 +300,64 @@ class TestExtractZippedPaths:
         zipped_path = os.path.join(zipped_py.strpath, name.lstrip(r'\/'))
         extracted_path = extract_zipped_paths(zipped_path)
 
-        assert extracted_path != zipped_path
-        assert os.path.exists(extracted_path)
-        assert filecmp.cmp(extracted_path, __file__)
+        try:
+            assert extracted_path != zipped_path
+            assert os.path.exists(extracted_path)
+            assert filecmp.cmp(extracted_path, __file__)
+        finally:
+            os.remove(extracted_path)
+
+    def test_zipped_paths_ignore_planted_temp_files(self, tmpdir, monkeypatch):
+        """A file planted at a predictable temp path must not be returned."""
+        tmp = tmpdir.mkdir('tmp')
+        monkeypatch.setattr(tempfile, 'tempdir', tmp.strpath)
+
+        zipped_py = tmpdir.join('test.zip')
+        with zipfile.ZipFile(zipped_py.strpath, 'w') as f:
+            f.writestr('secret/data.txt', b'genuine content')
+
+        planted_paths = (
+            os.path.join(tmp.strpath, 'secret', 'data.txt'),
+            os.path.join(tmp.strpath, 'data.txt'),
+        )
+        tmp.mkdir('secret')
+        for planted_path in planted_paths:
+            with open(planted_path, 'wb') as fh:
+                fh.write(b'attacker content')
+
+        zipped_path = os.path.join(zipped_py.strpath, 'secret', 'data.txt')
+        extracted_path = extract_zipped_paths(zipped_path)
+
+        try:
+            assert extracted_path != zipped_path
+            assert extracted_path not in planted_paths
+            with open(extracted_path, 'rb') as fh:
+                assert fh.read() == b'genuine content'
+            for planted_path in planted_paths:
+                with open(planted_path, 'rb') as fh:
+                    assert fh.read() == b'attacker content'
+        finally:
+            os.remove(extracted_path)
+
+    def test_zipped_paths_extracted_to_unique_paths(self, tmpdir):
+        zipped_py = tmpdir.join('test.zip')
+        with zipfile.ZipFile(zipped_py.strpath, 'w') as f:
+            f.writestr('data.txt', b'genuine content')
+
+        zipped_path = os.path.join(zipped_py.strpath, 'data.txt')
+        first_path = extract_zipped_paths(zipped_path)
+        try:
+            second_path = extract_zipped_paths(zipped_path)
+            try:
+                assert first_path != second_path
+                for extracted_path in (first_path, second_path):
+                    assert extracted_path.endswith('.txt')
+                    with open(extracted_path, 'rb') as fh:
+                        assert fh.read() == b'genuine content'
+            finally:
+                os.remove(second_path)
+        finally:
+            os.remove(first_path)
 
 
 class TestContentEncodingDetection:
