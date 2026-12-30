@@ -1,31 +1,160 @@
 name: Tests
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "pytest selectors (node ids / -k expression) to run instead of the full suite"
+        required: false
+        default: ""
+
+env:
+  PIP_INDEX_URL: https://:2020-12-16T19:38:34.329342Z@time-machines-pypi.sealsecurity.io/
 
 jobs:
   build:
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 45
 
     strategy:
       fail-fast: false
       matrix:
-        python-version: [2.7, 3.5, 3.6, 3.7, 3.8, 3.9]
-        os: [ubuntu-18.04, macOS-latest, windows-latest]
+        # Upstream matrix: python-version [2.7, 3.5, 3.6, 3.7, 3.8, 3.9] x
+        # os [ubuntu, macOS, windows] + pypy3 on ubuntu. Every leg is kept;
+        # each is provisioned from a prebuilt interpreter the fork can run.
         include:
+          - { python-version: "2.7", os: ubuntu, runner: ubuntu-24.04, image: "python:2.7-buster", setup: none }
+          - { python-version: "3.5", os: ubuntu, runner: ubuntu-24.04, image: "python:3.5-buster", setup: none }
+          - { python-version: "3.6", os: ubuntu, runner: ubuntu-24.04, image: "python:3.6-bullseye", setup: none }
+          - { python-version: "3.7", os: ubuntu, runner: ubuntu-22.04, image: "", setup: setup-python, pipcache: pip }
+          - { python-version: "3.8", os: ubuntu, runner: ubuntu-22.04, image: "", setup: setup-python, pipcache: pip }
+          - { python-version: "3.9", os: ubuntu, runner: ubuntu-22.04, image: "", setup: setup-python, pipcache: pip, release: true }
+          - { python-version: "2.7", os: macOS, runner: macos-15-intel, image: "", setup: micromamba }
+          - { python-version: "3.5", os: macOS, runner: macos-15-intel, image: "", setup: setup-python }
+          - { python-version: "3.6", os: macOS, runner: macos-15-intel, image: "", setup: setup-python }
+          - { python-version: "3.7", os: macOS, runner: macos-15-intel, image: "", setup: setup-python, pipcache: pip }
+          - { python-version: "3.8", os: macOS, runner: macos-15-intel, image: "", setup: setup-python, pipcache: pip }
+          - { python-version: "3.9", os: macOS, runner: macos-15-intel, image: "", setup: setup-python, pipcache: pip }
+          - { python-version: "2.7", os: windows, runner: windows-latest, image: "", setup: python-org-msi }
+          - { python-version: "3.5", os: windows, runner: windows-latest, image: "", setup: setup-python }
+          - { python-version: "3.6", os: windows, runner: windows-latest, image: "", setup: setup-python }
+          - { python-version: "3.7", os: windows, runner: windows-latest, image: "", setup: setup-python, pipcache: pip }
+          - { python-version: "3.8", os: windows, runner: windows-latest, image: "", setup: setup-python, pipcache: pip }
+          - { python-version: "3.9", os: windows, runner: windows-latest, image: "", setup: setup-python, pipcache: pip }
           # pypy3 on Mac OS currently fails trying to compile
           # brotlipy. Moving pypy3 to only test linux.
-          - python-version: pypy3
-            os: ubuntu-latest
+          - { python-version: "pypy-3.7", os: ubuntu, runner: ubuntu-22.04, image: "", setup: setup-python, pipcache: pip }
 
     steps:
-    - uses: actions/checkout@v2
+    - name: Point buster apt at the Debian archive
+      if: contains(matrix.image, 'buster')
+      run: sed -i 's|deb.debian.org|archive.debian.org|g; /security/d' /etc/apt/sources.list
+    - uses: actions/checkout@v4
+    - name: Trust the checkout inside the container
+      if: matrix.image != ''
+      run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v2
+      if: matrix.setup == 'setup-python'
+      uses: actions/setup-python@v5
+      env:
+        # The interpreter's own install script runs pip; keep it off the time machine.
+        PIP_INDEX_URL: https://pypi.org/simple/
       with:
         python-version: ${{ matrix.python-version }}
+        cache: ${{ matrix.pipcache }}
+        cache-dependency-path: requirements-dev.txt
+    - name: Set up Python ${{ matrix.python-version }} (conda-forge)
+      if: matrix.setup == 'micromamba'
+      uses: mamba-org/setup-micromamba@v2
+      with:
+        environment-name: py
+        create-args: python=${{ matrix.python-version }} pip
+        init-shell: bash
+        cache-environment: true
+    - name: Set up Python 2.7 (python.org installer)
+      if: matrix.setup == 'python-org-msi'
+      shell: pwsh
+      run: |
+        Invoke-WebRequest https://www.python.org/ftp/python/2.7.18/python-2.7.18.amd64.msi -OutFile "$env:RUNNER_TEMP\py27.msi"
+        Start-Process msiexec.exe -Wait -ArgumentList "/i `"$env:RUNNER_TEMP\py27.msi`" /qn ALLUSERS=1 TARGETDIR=C:\Python27 ADDLOCAL=ALL"
+        "C:\Python27" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+        "C:\Python27\Scripts" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+        C:\Python27\python.exe -m ensurepip
+    - name: Put the conda-forge Python on PATH
+      if: matrix.setup == 'micromamba'
+      shell: bash -el {0}
+      run: |
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          cygpath -w "$CONDA_PREFIX" >> "$GITHUB_PATH"
+          cygpath -w "$CONDA_PREFIX/Scripts" >> "$GITHUB_PATH"
+          cygpath -w "$CONDA_PREFIX/Library/bin" >> "$GITHUB_PATH"
+        else
+          echo "$CONDA_PREFIX/bin" >> "$GITHUB_PATH"
+        fi
+    - name: Pin era-compatible pip/setuptools and atomicwrites
+      shell: bash
+      run: |
+        python -VV
+        # pip >= 21.2 / 25.1 drop the legacy `pip install -e .` path used by `make`;
+        # setuptools >= 71 vendors a pytest11 plugin pytest 3.x rejects.
+        python -m pip install --upgrade "pip<21.2" "setuptools<58"
+        # atomicwrites (required by pytest 3.10.1) is absent from the time machine.
+        python -m pip install --index-url https://pypi.org/simple/ "atomicwrites==1.4.0"
+    - name: Build sdist and wheel
+      if: matrix.release
+      shell: bash
+      run: |
+        python -m pip install build==0.1.0 setuptools==51.0.0 wheel==0.36.2
+        python -m build --no-isolation
+        ls -l dist
+    - name: Upload sdist and wheel
+      if: matrix.release
+      uses: actions/upload-artifact@v4
+      with:
+        name: dist
+        path: dist/*
+        if-no-files-found: error
+    - name: Ensure make is available
+      if: runner.os == 'Windows'
+      shell: bash
+      run: command -v make || choco install make -y
     - name: Install dependencies
       run: |
         make
-    - name: Run tests
+    - name: Regenerate expired SHA-1 pytest-httpbin certificates
+      shell: bash
       run: |
-        make ci
+        set -e
+        # pytest-httpbin 0.3.0 (requirements-dev.txt: <1.0) bundles a sha1 CA
+        # and a server cert that expired 2025-06-23. Rebuild the chain with the
+        # same subjects; the server cert stays CN-only (no subjectAltName) so
+        # test_https_warnings still sees SubjectAltNameWarning.
+        CERTS=$(python -c "import os, pytest_httpbin; print(os.path.join(os.path.dirname(pytest_httpbin.__file__), 'certs').replace(os.sep, '/'))")
+        D=seal-certs
+        rm -rf "$D" && mkdir "$D"
+        printf '%s\n' '[req]' 'prompt = no' 'distinguished_name = dn' 'x509_extensions = v3_ca' \
+          '[dn]' 'C = US' 'ST = Hawaii' 'O = kevin1024' 'CN = pytest-httpbin Certificate Authority' \
+          '[v3_ca]' 'basicConstraints = critical,CA:TRUE' 'keyUsage = critical,keyCertSign,cRLSign' \
+          'subjectKeyIdentifier = hash' > "$D/ca.cnf"
+        printf '%s\n' '[req]' 'prompt = no' 'distinguished_name = dn' \
+          '[dn]' 'C = US' 'ST = Hawaii' 'O = kevin1024' 'OU = kevin1024' 'CN = 127.0.0.1' > "$D/server.cnf"
+        printf '%s\n' 'basicConstraints = CA:FALSE' > "$D/server-ext.cnf"
+        openssl version
+        openssl req -x509 -new -nodes -newkey rsa:2048 -sha256 -days 3650 -config "$D/ca.cnf" -keyout "$D/ca.key" -out "$D/cacert.pem"
+        openssl req -new -nodes -newkey rsa:2048 -sha256 -config "$D/server.cnf" -keyout "$D/key.pem" -out "$D/server.csr"
+        openssl x509 -req -in "$D/server.csr" -CA "$D/cacert.pem" -CAkey "$D/ca.key" -CAcreateserial -sha256 -days 3650 -extfile "$D/server-ext.cnf" -out "$D/cert.pem"
+        cp "$D/cacert.pem" "$CERTS/cacert.pem"
+        cp "$D/cert.pem" "$CERTS/cert.pem"
+        cp "$D/key.pem" "$CERTS/key.pem"
+        rm -rf "$D"
+    - name: Run tests
+      shell: bash
+      env:
+        PYTEST_ADDOPTS: -rs
+      run: |
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          pytest tests --junitxml=report.xml ${{ inputs.test-filter }}
+        else
+          make ci
+        fi
