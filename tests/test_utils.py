@@ -14,7 +14,7 @@ from requests.structures import CaseInsensitiveDict
 from requests.utils import (
     address_in_network, dotted_netmask, extract_zipped_paths,
     get_auth_from_url, _parse_content_type_header, get_encoding_from_headers,
-    get_encodings_from_content, get_environ_proxies,
+    get_encodings_from_content, get_environ_proxies, get_netrc_auth,
     guess_filename, guess_json_utf, is_ipv4_address,
     is_valid_cidr, iter_slices, parse_dict_header,
     parse_header_links, prepend_scheme_if_needed,
@@ -113,6 +113,24 @@ class TestSuperLen:
     def test_super_len_with_no_matches(self):
         """Ensure that objects without any length methods default to 0"""
         assert super_len(object()) == 0
+
+
+class TestGetNetrcAuth:
+    def test_works(self, tmpdir, monkeypatch):
+        netrc_path = str(tmpdir.join('.netrc'))
+        monkeypatch.setenv('NETRC', netrc_path)
+        with open(netrc_path, 'w') as f:
+            f.write('machine example.com login aaaa password bbbb\n')
+        auth = get_netrc_auth('http://example.com/thing')
+        assert auth == ('aaaa', 'bbbb')
+
+    def test_not_vulnerable_to_bad_url_parsing(self, tmpdir, monkeypatch):
+        netrc_path = str(tmpdir.join('.netrc'))
+        monkeypatch.setenv('NETRC', netrc_path)
+        with open(netrc_path, 'w') as f:
+            f.write('machine example.com login aaaa password bbbb\n')
+        auth = get_netrc_auth("http://example.com:@evil.com/'")
+        assert auth is None
 
 
 class TestToKeyValList:
