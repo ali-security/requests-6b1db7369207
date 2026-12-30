@@ -8,6 +8,7 @@ import os
 import pickle
 import collections
 import contextlib
+import threading
 import warnings
 import re
 
@@ -33,12 +34,20 @@ from requests.hooks import default_hooks
 from requests.compat import MutableMapping
 
 from .compat import StringIO, u
+from .testserver.server import TLSServer, consume_socket_content
 from .utils import override_environ
 from urllib3.util import Timeout as Urllib3Timeout
 
 # Requests to this URL should always fail with a connection timeout (nothing
 # listening on that port)
 TARPIT = 'http://10.255.255.1'
+
+# Certificates used by the local TLS test server (see tests/certs)
+CERTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'certs')
+
+
+def cert_path(*parts):
+    return os.path.join(CERTS_DIR, *parts)
 
 try:
     from ssl import SSLContext
@@ -1864,6 +1873,234 @@ class TestRequests:
         adapter = HTTPAdapter()
         headers = adapter.proxy_headers("http://user:@httpbin.org")
         assert headers == {'Proxy-Authorization': 'Basic dXNlcjo='}
+
+    def test_different_connection_pool_for_tls_settings_verify_True(self):
+        def response_handler(sock):
+            consume_socket_content(sock, timeout=0.5)
+            sock.send(
+                b'HTTP/1.1 200 OK\r\n'
+                b'Content-Length: 18\r\n\r\n'
+                b'\xff\xfe{\x00"\x00K0"\x00=\x00"\x00\xab0"\x00\r\n'
+            )
+
+        s = requests.Session()
+        close_server = threading.Event()
+        server = TLSServer(
+            handler=response_handler,
+            wait_to_close_event=close_server,
+            requests_to_handle=3,
+            cert_chain=cert_path('expired', 'server', 'server.pem'),
+            keyfile=cert_path('expired', 'server', 'server.key'),
+        )
+
+        with server as (host, port):
+            url = 'https://{}:{}'.format(host, port)
+            r1 = s.get(url, verify=False)
+            assert r1.status_code == 200
+
+            # Cannot verify self-signed certificate
+            with pytest.raises(requests.exceptions.SSLError):
+                s.get(url)
+
+            close_server.set()
+        assert 2 == len(s.adapters['https://'].poolmanager.pools)
+
+    def test_different_connection_pool_for_tls_settings_verify_bundle_expired_cert(
+        self,
+    ):
+        def response_handler(sock):
+            consume_socket_content(sock, timeout=0.5)
+            sock.send(
+                b'HTTP/1.1 200 OK\r\n'
+                b'Content-Length: 18\r\n\r\n'
+                b'\xff\xfe{\x00"\x00K0"\x00=\x00"\x00\xab0"\x00\r\n'
+            )
+
+        s = requests.Session()
+        close_server = threading.Event()
+        server = TLSServer(
+            handler=response_handler,
+            wait_to_close_event=close_server,
+            requests_to_handle=3,
+            cert_chain=cert_path('expired', 'server', 'server.pem'),
+            keyfile=cert_path('expired', 'server', 'server.key'),
+        )
+
+        with server as (host, port):
+            url = 'https://{}:{}'.format(host, port)
+            r1 = s.get(url, verify=False)
+            assert r1.status_code == 200
+
+            # Has right trust bundle, but certificate expired
+            with pytest.raises(requests.exceptions.SSLError):
+                s.get(url, verify=cert_path('expired', 'ca', 'ca.crt'))
+
+            close_server.set()
+        assert 2 == len(s.adapters['https://'].poolmanager.pools)
+
+    def test_different_connection_pool_for_tls_settings_verify_bundle_unexpired_cert(
+        self,
+    ):
+        def response_handler(sock):
+            consume_socket_content(sock, timeout=0.5)
+            sock.send(
+                b'HTTP/1.1 200 OK\r\n'
+                b'Content-Length: 18\r\n\r\n'
+                b'\xff\xfe{\x00"\x00K0"\x00=\x00"\x00\xab0"\x00\r\n'
+            )
+
+        s = requests.Session()
+        close_server = threading.Event()
+        server = TLSServer(
+            handler=response_handler,
+            wait_to_close_event=close_server,
+            requests_to_handle=3,
+            cert_chain=cert_path('valid', 'server', 'server.pem'),
+            keyfile=cert_path('valid', 'server', 'server.key'),
+        )
+
+        with server as (host, port):
+            url = 'https://{}:{}'.format(host, port)
+            r1 = s.get(url, verify=False)
+            assert r1.status_code == 200
+
+            # The valid server certificate is issued by the same CA
+            r2 = s.get(url, verify=cert_path('expired', 'ca', 'ca.crt'))
+            assert r2.status_code == 200
+
+            close_server.set()
+        assert 2 == len(s.adapters['https://'].poolmanager.pools)
+
+    def test_different_connection_pool_for_mtls_settings(self):
+        client_cert = [None]
+
+        def response_handler(sock):
+            client_cert[0] = sock.getpeercert()
+            consume_socket_content(sock, timeout=0.5)
+            sock.send(
+                b'HTTP/1.1 200 OK\r\n'
+                b'Content-Length: 18\r\n\r\n'
+                b'\xff\xfe{\x00"\x00K0"\x00=\x00"\x00\xab0"\x00\r\n'
+            )
+
+        s = requests.Session()
+        close_server = threading.Event()
+        server = TLSServer(
+            handler=response_handler,
+            wait_to_close_event=close_server,
+            requests_to_handle=2,
+            cert_chain=cert_path('expired', 'server', 'server.pem'),
+            keyfile=cert_path('expired', 'server', 'server.key'),
+            mutual_tls=True,
+            cacert=cert_path('expired', 'ca', 'ca.crt'),
+        )
+
+        cert = (
+            cert_path('mtls', 'client', 'client.pem'),
+            cert_path('mtls', 'client', 'client.key'),
+        )
+        with server as (host, port):
+            url = 'https://{}:{}'.format(host, port)
+            r1 = s.get(url, verify=False, cert=cert)
+            assert r1.status_code == 200
+            with pytest.raises(requests.exceptions.SSLError):
+                s.get(url, cert=cert)
+            close_server.set()
+
+        assert client_cert[0] is not None
+
+    @pytest.mark.parametrize(
+        'proxies', ({}, {'https': 'http://proxy.example.invalid:3128'})
+    )
+    def test_different_connection_pool_for_tls_settings_pool_key(self, proxies):
+        adapter = HTTPAdapter()
+        request = requests.Request('GET', 'https://localhost/').prepare()
+
+        def get_conn(verify, cert=None):
+            return adapter.get_connection_with_tls_context(
+                request, verify, proxies=proxies, cert=cert
+            )
+
+        verified = get_conn(True)
+        assert get_conn(True) is verified
+
+        unverified = get_conn(False)
+        assert unverified is not verified
+        # cert_verify() treats any falsy verify as "do not verify"
+        assert get_conn(None) is unverified
+        assert get_conn(True) is verified
+
+        bundle = get_conn(cert_path('expired', 'ca', 'ca.crt'))
+        assert bundle is not verified
+        assert bundle is not unverified
+
+        client_cert = (
+            cert_path('mtls', 'client', 'client.pem'),
+            cert_path('mtls', 'client', 'client.key'),
+        )
+        mtls = get_conn(True, cert=client_cert)
+        assert mtls is not verified
+        assert get_conn(True, cert=list(client_cert)) is mtls
+        assert get_conn(False, cert=client_cert) is not mtls
+
+    def test_adapter_get_connection_override_is_used(self):
+        # HTTPAdapter subclasses that only override get_connection() (e.g.
+        # adapters for http+unix:// or http+docker:// URLs) keep working.
+        class ConnectionRequested(Exception):
+            pass
+
+        calls = []
+
+        class LegacyAdapter(HTTPAdapter):
+            def get_connection(self, url, proxies=None):
+                calls.append(url)
+                raise ConnectionRequested()
+
+        s = requests.Session()
+        s.mount('http+legacy://', LegacyAdapter())
+        with pytest.raises(ConnectionRequested):
+            s.get('http+legacy://localhost/info')
+        assert calls == ['http+legacy://localhost/info']
+
+        def get_connection(url, proxies=None):
+            calls.append(url)
+            raise ConnectionRequested()
+
+        adapter = HTTPAdapter()
+        adapter.get_connection = get_connection
+        s.mount('http+legacy://', adapter)
+        with pytest.raises(ConnectionRequested):
+            s.get('http+legacy://localhost/version')
+        assert calls == [
+            'http+legacy://localhost/info',
+            'http+legacy://localhost/version',
+        ]
+
+    def test_adapter_get_connection_with_tls_context_override_is_used(self):
+        class ConnectionRequested(Exception):
+            pass
+
+        calls = []
+
+        class Adapter(HTTPAdapter):
+            def get_connection(self, url, proxies=None):
+                raise AssertionError('get_connection() should not be called')
+
+            def get_connection_with_tls_context(
+                self, request, verify, proxies=None, cert=None
+            ):
+                calls.append((request.url, verify, cert))
+                raise ConnectionRequested()
+
+        cert = (
+            cert_path('mtls', 'client', 'client.pem'),
+            cert_path('mtls', 'client', 'client.key'),
+        )
+        s = requests.Session()
+        s.mount('https://', Adapter())
+        with pytest.raises(ConnectionRequested):
+            s.get('https://localhost/info', verify=False, cert=cert)
+        assert calls == [('https://localhost/info', False, cert)]
 
     def test_response_json_when_content_is_None(self, httpbin):
         r = requests.get(httpbin('/status/204'))
